@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   CheckCircle2,
@@ -45,6 +45,13 @@ import {
   Area,
   Legend,
 } from "recharts";
+import {
+  formatTimer,
+  parseFocusMins,
+  readTimer,
+  msLeft,
+  MAX_FOCUS_MINS,
+} from "./pomodoro";
 
 // --- CONSTANTS ---
 const COURSE_COLORS = [
@@ -92,20 +99,35 @@ const formatDate = (date) => {
   return `${year}-${month}-${day}`;
 };
 
+let audioCtx;
+// Browsers only allow sound after a user gesture, so this runs on the Start click.
+const unlockAudio = () => {
+  try {
+    audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx.resume();
+  } catch (e) {}
+};
+
 const playChime = () => {
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(587.33, ctx.currentTime);
-    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.2);
-    gain.gain.setValueAtTime(0.3, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.8);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.8);
+    unlockAudio();
+    const ctx = audioCtx;
+    const asked = Date.now();
+    // Blocked audio stays pending until a later click; don't beep then.
+    ctx.resume().then(() => {
+      if (Date.now() - asked > 1000) return;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.2);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.8);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.8);
+    });
   } catch (e) {}
 };
 
@@ -281,6 +303,25 @@ export default function App() {
     "cadence_calendar_notes",
     {},
   );
+
+  // Held here so the timers keep running on every page.
+  const focus = useCountdown("cadence_focus_timer", 25, (endedAt, mins) =>
+    setPomoLog([
+      ...(pomoLog || []).filter((p) => p.id !== endedAt),
+      { id: endedAt, date: formatDate(endedAt), mins },
+    ]),
+  );
+  const rest = useCountdown("cadence_break_timer", 5);
+
+  // After a reload there has been no Start click, so allow sound on any input.
+  useEffect(() => {
+    const events = ["pointerdown", "keydown"];
+    events.forEach((e) =>
+      document.addEventListener(e, unlockAudio, { once: true }),
+    );
+    return () =>
+      events.forEach((e) => document.removeEventListener(e, unlockAudio));
+  }, []);
 
   useEffect(() => {
     const isDark =
@@ -477,7 +518,7 @@ export default function App() {
         queue={combinedRevisionQueue}
       />
     ),
-    pomodoro: <PomodoroView pomoLog={pomoLog} setPomoLog={setPomoLog} />,
+    pomodoro: <PomodoroView pomoLog={pomoLog} focus={focus} rest={rest} />,
     todos: <TodosView todos={todos} setTodos={setTodos} />,
     calendar: (
       <CalendarView
@@ -1902,97 +1943,239 @@ function RevisionView({
   );
 }
 
-function PomodoroView({ pomoLog, setPomoLog }) {
-  const [mode, setMode] = useState(25);
-  const [timeLeft, setTimeLeft] = useState(25 * 60);
-  const [isRunning, setIsRunning] = useState(false);
-  const [sessionsCompleted, setSessionsCompleted] = useState(0);
+// A timer is saved as timestamps, so it survives navigation, reloads and restarts.
+function useCountdown(key, defaultMins, onComplete) {
+  const [saved, setSaved] = useLocalStorage(key, null);
+  const timer = readTimer(saved, defaultMins);
+  const { mins, endsAt, left } = timer;
+  const completeRef = useRef();
+  useEffect(() => {
+    completeRef.current = (beep) => {
+      const finish = (first) => {
+        try {
+          // Another tab may have finished, paused or reset this timer already.
+          const stored = readTimer(
+            JSON.parse(localStorage.getItem(key)),
+            defaultMins,
+          );
+          if (stored.endsAt !== endsAt) return setSaved(stored);
+        } catch (e) {}
+        setSaved({ mins, endsAt: null, left: 0 });
+        if (!first) return;
+        if (beep) playChime();
+        onComplete?.(endsAt, mins);
+      };
+      if (!navigator.locks) return finish(true);
+      // Tabs see each other's storage late, so only the lock holder beeps and logs.
+      navigator.locks.request(
+        `${key}:${endsAt}`,
+        { ifAvailable: true },
+        (lock) => {
+          finish(lock !== null);
+          return new Promise((done) => setTimeout(done, 3000));
+        },
+      );
+    };
+  });
 
   useEffect(() => {
-    let timer = null;
-    if (isRunning && timeLeft > 0)
-      timer = setInterval(() => setTimeLeft((prev) => prev - 1), 1000);
-    else if (timeLeft === 0 && isRunning) {
-      setIsRunning(false);
-      playChime();
-      if (mode === 25) {
-        setSessionsCompleted((prev) => prev + 1);
-        setPomoLog([
-          ...(pomoLog || []),
-          { id: Date.now(), date: formatDate(new Date()), mins: 25 },
-        ]);
-        alert(
-          "Focus session complete! 25 minutes logged to your daily study target.",
-        );
-      } else alert("Break time over! Ready to lock back in?");
-    }
-    return () => clearInterval(timer);
-  }, [isRunning, timeLeft, mode, pomoLog, setPomoLog]);
+    if (!endsAt) return;
+    // Already over when we start watching: it ran out while the app was closed.
+    const beep = endsAt > Date.now();
+    const tick = () => {
+      if (Date.now() < endsAt) return;
+      clearInterval(interval);
+      clearTimeout(timeout);
+      completeRef.current(beep);
+    };
+    const interval = setInterval(tick, 250);
+    // A one-off timeout is not slowed to once a minute in a hidden tab.
+    const timeout = setTimeout(tick, Math.max(0, endsAt - Date.now()) + 50);
+    return () => {
+      clearInterval(interval);
+      clearTimeout(timeout);
+    };
+  }, [endsAt]);
 
-  const switchMode = (m) => {
-    setIsRunning(false);
-    setMode(m);
-    setTimeLeft(m * 60);
+  return {
+    ...timer,
+    running: endsAt !== null,
+    inProgress: endsAt !== null || left > 0,
+    toggle: () => {
+      if (endsAt) {
+        const ms = msLeft(timer, Date.now());
+        // At zero, leave it for the tick to complete.
+        if (ms > 0) setSaved({ mins, endsAt: null, left: ms });
+        return;
+      }
+      unlockAudio();
+      // Play at 00:00 starts a fresh session.
+      setSaved({
+        mins,
+        endsAt: Date.now() + (left || mins * 60000),
+        left: null,
+      });
+    },
+    reset: () => setSaved({ mins, endsAt: null, left: null }),
+    setMins: (next) => setSaved({ mins: next, endsAt: null, left: null }),
   };
-  const minutes = Math.floor(timeLeft / 60);
-  const seconds = timeLeft % 60;
-  const formattedTime = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function TimerCard({
+  label,
+  timer,
+  disabled,
+  doneMessage,
+  borderClass,
+  barClass,
+  children,
+}) {
+  // Repaint while running; the time itself always comes from the clock.
+  const [, repaint] = useState(0);
+  useEffect(() => {
+    if (!timer.running) return;
+    const id = setInterval(() => repaint((n) => n + 1), 250);
+    return () => clearInterval(id);
+  }, [timer.running]);
+  const total = timer.mins * 60000;
+  const ms = Math.min(msLeft(timer, Date.now()), total);
+  const secsLeft = Math.ceil(ms / 1000);
+  const percent = Math.round(((total - secsLeft * 1000) / total) * 100);
+  return (
+    <Card className={`p-6 sm:p-8 border-t-8 ${borderClass}`}>
+      <h2 className="text-lg font-extrabold mb-4">{label}</h2>
+      <div className="min-h-[5rem]">{children}</div>
+      <div
+        role="timer"
+        aria-label={`${label} time remaining`}
+        className="text-5xl sm:text-6xl font-extrabold font-mono tracking-tighter my-6 text-slate-900 dark:text-white"
+      >
+        {formatTimer(secsLeft)}
+      </div>
+      <div
+        role="progressbar"
+        aria-label={`${label} progress`}
+        aria-valuenow={percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        className="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-2 mb-6"
+      >
+        <div
+          className={`h-2 rounded-full ${barClass}`}
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+      <div className="flex justify-center gap-4">
+        <button
+          onClick={timer.toggle}
+          disabled={disabled}
+          aria-label={`${timer.running ? "Pause" : "Start"} ${label} timer`}
+          className="w-14 h-14 sm:w-16 sm:h-16 bg-indigo-600 text-white rounded-2xl flex items-center justify-center shadow-lg hover:bg-indigo-700 transition-transform active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {timer.running ? (
+            <Pause size={28} />
+          ) : (
+            <Play size={28} className="ml-1" />
+          )}
+        </button>
+        <button
+          onClick={timer.reset}
+          aria-label={`Reset ${label} timer`}
+          className="w-14 h-14 sm:w-16 sm:h-16 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-2xl flex items-center justify-center hover:bg-slate-200 transition-colors"
+        >
+          <RotateCcw size={24} />
+        </button>
+      </div>
+      <p
+        role="status"
+        className="min-h-[2.5rem] mt-4 text-sm font-bold text-emerald-600 dark:text-emerald-400"
+      >
+        {secsLeft === 0 ? doneMessage : ""}
+      </p>
+    </Card>
+  );
+}
+
+function PomodoroView({ pomoLog, focus, rest }) {
+  const [focusText, setFocusText] = useState(String(focus.mins));
+  const invalid = parseFocusMins(focusText) === null;
+  const today = formatDate(new Date());
+  const sessionsToday = (pomoLog || []).filter((p) => p.date === today).length;
+
+  const changeFocus = (text) => {
+    setFocusText(text);
+    const mins = parseFocusMins(text);
+    if (mins !== null) focus.setMins(mins);
+  };
 
   return (
-    <div className="space-y-6 max-w-3xl mx-auto text-center">
-      <Card className="p-6 sm:p-12 border-t-8 border-t-indigo-600">
+    <div className="space-y-6 max-w-5xl mx-auto text-center">
+      <div>
         <h1 className="text-2xl sm:text-3xl font-extrabold mb-2">
           Focus Pomodoro Timer
         </h1>
-        <p className="text-sm sm:text-base text-slate-500 font-medium mb-8">
-          25-minute sprints to clear backlog lectures smoothly. Completed focus
-          time counts automatically toward your daily study target.
+        <p className="text-sm sm:text-base text-slate-500 font-medium">
+          Focus for up to 4 hours at a time, with a separate break timer.
+          Completed focus time counts automatically toward your daily study
+          target.
         </p>
-        <div className="flex flex-wrap justify-center gap-2 sm:gap-3 mb-8 sm:mb-10">
-          <button
-            onClick={() => switchMode(25)}
-            className={`px-4 sm:px-6 py-2 sm:py-2.5 rounded-full font-bold transition-all text-sm sm:text-base ${mode === 25 ? "bg-indigo-600 text-white shadow-md" : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"}`}
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <TimerCard
+          label="Focus"
+          timer={focus}
+          disabled={invalid}
+          doneMessage={`Focus session complete! ${focus.mins} minutes logged to your daily study target.`}
+          borderClass="border-t-indigo-600"
+          barClass="bg-indigo-600"
+        >
+          <label className="text-xs font-bold text-slate-500 uppercase">
+            Minutes
+            <input
+              type="number"
+              min="1"
+              max={MAX_FOCUS_MINS}
+              value={focusText}
+              onChange={(e) => changeFocus(e.target.value)}
+              disabled={focus.inProgress}
+              aria-invalid={invalid}
+              className="ml-3 w-24 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-base font-bold text-center text-slate-900 dark:text-white outline-none focus:border-indigo-500 disabled:opacity-50"
+            />
+          </label>
+          <p
+            className={`text-xs font-medium mt-2 ${invalid ? "text-rose-600" : "text-slate-400"}`}
           >
-            25m Focus
-          </button>
-          <button
-            onClick={() => switchMode(5)}
-            className={`px-4 sm:px-6 py-2 sm:py-2.5 rounded-full font-bold transition-all text-sm sm:text-base ${mode === 5 ? "bg-indigo-600 text-white shadow-md" : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"}`}
-          >
-            5m Break
-          </button>
-          <button
-            onClick={() => switchMode(15)}
-            className={`px-4 sm:px-6 py-2 sm:py-2.5 rounded-full font-bold transition-all text-sm sm:text-base ${mode === 15 ? "bg-indigo-600 text-white shadow-md" : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"}`}
-          >
-            15m Break
-          </button>
-        </div>
-        <div className="text-6xl sm:text-7xl font-extrabold font-mono tracking-tighter my-8 text-slate-900 dark:text-white">
-          {formattedTime}
-        </div>
-        <div className="flex justify-center gap-4">
-          <button
-            onClick={() => setIsRunning(!isRunning)}
-            className="w-14 h-14 sm:w-16 sm:h-16 bg-indigo-600 text-white rounded-2xl flex items-center justify-center shadow-lg hover:bg-indigo-700 transition-transform active:scale-95"
-          >
-            {isRunning ? (
-              <Pause size={28} />
-            ) : (
-              <Play size={28} className="ml-1" />
-            )}
-          </button>
-          <button
-            onClick={() => switchMode(mode)}
-            className="w-14 h-14 sm:w-16 sm:h-16 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-2xl flex items-center justify-center hover:bg-slate-200 transition-colors"
-          >
-            <RotateCcw size={24} />
-          </button>
-        </div>
-        <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mt-8 sm:mt-10">
-          Sessions Completed Today: {sessionsCompleted}
-        </p>
-      </Card>
+            {invalid
+              ? `Enter a whole number from 1 to ${MAX_FOCUS_MINS}.`
+              : focus.inProgress
+                ? "Reset to change the duration."
+                : `Up to ${MAX_FOCUS_MINS} minutes.`}
+          </p>
+        </TimerCard>
+        <TimerCard
+          label="Break"
+          timer={rest}
+          doneMessage="Break time over! Ready to lock back in?"
+          borderClass="border-t-emerald-500"
+          barClass="bg-emerald-500"
+        >
+          <div className="flex justify-center gap-2 sm:gap-3">
+            {[5, 15].map((m) => (
+              <button
+                key={m}
+                onClick={() => rest.setMins(m)}
+                aria-pressed={rest.mins === m}
+                className={`px-4 py-2 sm:py-2.5 rounded-full font-bold whitespace-nowrap transition-all text-sm sm:text-base ${rest.mins === m ? "bg-indigo-600 text-white shadow-md" : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"}`}
+              >
+                {m}m Break
+              </button>
+            ))}
+          </div>
+        </TimerCard>
+      </div>
+      <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">
+        Sessions Completed Today: {sessionsToday}
+      </p>
     </div>
   );
 }
